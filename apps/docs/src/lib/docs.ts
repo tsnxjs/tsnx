@@ -23,7 +23,7 @@ export type Doc = {
 };
 
 export const repository = "https://github.com/tsnxjs/tsnx";
-export const version = "2.2.0";
+export const version = "2.3.0";
 
 export const helloExample = "import { WebApplication, Results } from '@tsnx/web';\n\nconst builder = WebApplication.createBuilder();\nconst app = builder.build();\n\napp.mapGet('/hello', () => {\n  return Results.json({ message: 'Hello, TSNX!' });\n});\n\nawait app.run();";
 
@@ -108,7 +108,7 @@ export const docs: Doc[] = [
         "id": "familiar-by-design",
         "title": "Familiar by design",
         "text": "If you know ASP.NET, the architecture will feel familiar. TSNX uses JavaScript primitives where they fit: promises for asynchronous work, AbortSignal for cancellation, and explicit schema descriptors for runtime validation. TSNX adapts these concepts; it does not promise complete ASP.NET API parity.",
-        "note": "You are reading the TSNX v2.2.0 documentation. Review the migration notes before upgrading production applications."
+        "note": "You are reading the TSNX v2.3.0 documentation. Review the migration notes before upgrading production applications."
       },
       {
         "id": "request-journey",
@@ -1351,6 +1351,17 @@ export const docs: Doc[] = [
         "text": "Use withOpenApiDocs() on the route builder for examples or exceptional schema overrides. Native enums and discriminated variants should come from TSNX descriptors so the OpenAPI contract and runtime parser stay aligned. Array paths use [] to address each item.",
         "filename": "src/routes/items.ts",
         "code": "import { WebApplication, Results, body, array, enumeration, literal } from '@tsnx/web';\nimport { mapOpenApi } from '@tsnx/openapi';\n\nenum ItemStatus { Draft = 'draft', Active = 'active' }\n\nconst CreateItem = {\n  status: enumeration(ItemStatus),\n  payment: { type: literal('COD') },\n  variants: array({ sku: String, price: Number }),\n};\n\nconst app = WebApplication.createBuilder().build();\n\napp.mapPost('/items', [body(CreateItem)], (input) => Results.created(input))\n  .withName('CreateItem')\n  .withOpenApiDocs({\n    requestBody: {\n      properties: {\n        'variants[].sku': { example: 'SKU-001' },\n        'variants[].price': { schema: { type: 'number', minimum: 0 } },\n      },\n    },\n  });\n\nmapOpenApi(app);"
+      },
+      {
+        "id": "openapi-schema-components",
+        "title": "Reuse schemas with components and $ref",
+        "text": "Plain descriptors are written inline wherever they are used. Wrap a schema in named() to emit it once under components.schemas and reference it with $ref, the way ASP.NET Core references each complex type. named() does not change binding: requests are still validated against the wrapped schema.",
+        "paragraphs": [
+          "A component is identified by its named() value, so define each schema once and reuse it. Two different schemas with the same name fail document generation. Schemas you pass in components.schemas take precedence over generated ones, and problem responses reference a shared ProblemDetails component.",
+          "withOpenApiDocs() request body docs that pass through a $ref apply to a copy inside that operation, so other endpoints using the component are unaffected."
+        ],
+        "filename": "src/contracts/users.ts",
+        "code": "import { WebApplication, Results, body, array, discriminatedUnion, enumeration, integer, lazy, literal, named, optional, type SchemaField } from '@tsnx/web';\nimport { mapOpenApi } from '@tsnx/openapi';\n\nexport const Role = named('Role', enumeration({ admin: 'admin', member: 'member' } as const));\nexport const Address = named('Address', { street: String, city: String });\nexport const User = named('User', { id: integer(), role: Role, address: optional(Address) });\n\n// Recursive schema: give lazy() the bound type and annotate the callback's return type.\ninterface Category { name: string; children: Category[] }\nexport const CategorySchema = named('Category', {\n  name: String,\n  children: array(lazy<Category>((): SchemaField => CategorySchema)),\n});\n\n// Named variants become $refs listed in discriminator.mapping.\nexport const Payment = discriminatedUnion('type', [\n  named('CardPayment', { type: literal('card'), last4: String }),\n  named('BankPayment', { type: literal('bank'), iban: String }),\n]);\n\nconst app = WebApplication.createBuilder().build();\n\napp.mapPost('/users', [body(User)], (input) => Results.created(input))\n  .withName('CreateUser')\n  .produces(201, User); // body and 201 → { \"$ref\": \"#/components/schemas/User\" }\n\nmapOpenApi(app, {\n  // Optional: rename components, or return null to inline one.\n  schemaReferenceId: (name) => name === 'Role' ? null : undefined,\n});"
       },
       {
         "id": "external-schema-openapi",
@@ -2794,7 +2805,7 @@ export const docs: Doc[] = [
       {
         "id": "documentation-scope",
         "title": "Scope of these guides",
-        "text": "These guides describe the TSNX 2.2.0 package ecosystem. Examples are checked against exported TypeScript declarations and regression suites.",
+        "text": "These guides describe the TSNX 2.3.0 package ecosystem. Examples are checked against exported TypeScript declarations and regression suites.",
         "paragraphs": [
           "Implementation links and regression-test references accompany the guides. Source behavior takes precedence over older README examples, architecture proposals, and legacy samples. Where a feature is application-owned, the guide says so."
         ]

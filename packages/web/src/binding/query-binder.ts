@@ -1,11 +1,12 @@
 import { BindingErrorEntry, RequestBindingException } from './binding-error.js';
-import { isArrayDescriptor, isNullable, isObjectDescriptor, isOptional } from './modifiers.js';
+import { isArrayDescriptor, isLazyDescriptor, isNamedDescriptor, isNullable, isObjectDescriptor, isOptional, unwrapSchemaReference } from './modifiers.js';
 import { isStandardSchema, validateStandardSchema } from './body-binder.js';
 import { parseTextField } from './text-parser.js';
 import { BindingSchema } from './types.js';
 
 export function bindQuery(schemaInput: any, source: URLSearchParams | Record<string, string | string[] | undefined>): any {
   if (isStandardSchema(schemaInput)) return validateStandardSchema(schemaInput, toQueryRecord(source), 'query');
+  schemaInput = unwrapSchemaReference(schemaInput);
   const descriptor = isObjectDescriptor(schemaInput) ? schemaInput : undefined;
   const schema: BindingSchema = descriptor ? descriptor.schema : schemaInput;
   const errors: BindingErrorEntry[] = [];
@@ -16,13 +17,13 @@ export function bindQuery(schemaInput: any, source: URLSearchParams | Record<str
     let current: any = field;
     let optional = false;
     let nullable = false;
-    while (isOptional(current) || isNullable(current)) {
+    while (isOptional(current) || isNullable(current) || isNamedDescriptor(current) || isLazyDescriptor(current)) {
       if (isOptional(current)) optional = true;
       if (isNullable(current)) nullable = true;
-      current = current.inner;
+      current = isLazyDescriptor(current) ? current.resolve() : current.inner;
     }
     const array = isArrayDescriptor(current) ? current : undefined;
-    if (array) current = array.inner;
+    if (array) current = unwrapSchemaReference(array.inner);
     if (values.length === 0) {
       if (!optional) errors.push(entry(key, 'required', `Query parameter '${key}' is required`));
       continue;

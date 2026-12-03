@@ -1,3 +1,5 @@
+import type { OpenApiSchemaReferenceId } from './schema-converter.js';
+
 export interface OpenApiContact {
   readonly name?: string;
   readonly url?: string;
@@ -120,11 +122,27 @@ export interface OpenApiOptions {
   readonly defaultSecurityScheme?: string;
   /** Pre-configured components (such as securitySchemes or schemas) to merge into the document. */
   readonly components?: Record<string, any>;
+  /**
+   * Chooses the `components.schemas` name for each `named()` schema. Return `null` to inline that schema
+   * instead of referencing it, or `undefined` to keep its own name.
+   */
+  readonly schemaReferenceId?: OpenApiSchemaReferenceId;
   /** Global security requirements applied across the document. */
   readonly security?: readonly Record<string, readonly string[]>[];
 }
 
-export type OpenApiSchemaAdapter = (schema: unknown) => any | undefined;
+/** Helpers handed to schema adapters while a document is generated. */
+export interface OpenApiSchemaAdapterContext {
+  /**
+   * Emits `schema` once under `components.schemas[name]` and returns a `$ref` to it. Pass the source schema
+   * as `owner` so registering it again returns the same reference; another owner with that name is an error.
+   */
+  registerSchema(name: string, schema: unknown, owner?: object): { $ref: string };
+  /** Converts a nested schema with the configured adapters and built-in converter. */
+  convert(schema: unknown): any;
+}
+
+export type OpenApiSchemaAdapter = (schema: unknown, context: OpenApiSchemaAdapterContext) => any | undefined;
 
 export interface OpenApiPropertyDocs {
   readonly enum?: readonly (string | number)[];

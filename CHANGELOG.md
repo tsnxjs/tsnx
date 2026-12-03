@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-03
+
+### Added
+- **OpenAPI schema components (`$ref`)**: `named(name, schema)` in `@tsnx/web` gives a schema a stable component name. `@tsnx/openapi` emits each named schema once under `components.schemas` and references it with `$ref` everywhere it is used, modeled after ASP.NET Core's per-type schema references.
+  - **Recursive schemas**: `lazy(() => schema)` defers resolution so a named schema can reference itself.
+  - **Named discriminated union variants**: `discriminatedUnion('type', [named('CardPayment', {...}), ...])` emits `$ref` variants with `discriminator.mapping`.
+  - **`schemaReferenceId` option**: rename components or return `null` to inline a schema (padanan `CreateSchemaReferenceId`).
+  - **`OpenApiSchemaRegistry`**: exported for `convertToJsonSchema(schema, registry)`; schema adapters receive a context with `registerSchema()` and `convert()`.
+  - `unwrapSchemaReference()`, `isNamedDescriptor()` and `isLazyDescriptor()` helpers in `@tsnx/web`.
+
+### Changed
+- Problem responses (`producesProblem()`, automatic 401/403) now reference a shared `#/components/schemas/ProblemDetails` component instead of inlining the schema. The schema itself is unchanged.
+- `.withOpenApiDocs()` request body docs follow `$ref`s and apply to an operation-local copy, leaving shared components unchanged.
+- **Architectural Decision Record**: Added [ADR 0017](docs/decisions/0017-openapi-schema-components.md).
+
 ## [2.2.0] - 2026-11-05
 
 ### Added
