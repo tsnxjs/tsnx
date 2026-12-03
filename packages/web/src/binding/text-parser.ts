@@ -2,7 +2,7 @@ import { BindingSource } from './binding-error.js';
 import {
   isDiscriminatedUnionDescriptor, isEnumDescriptor, isIntegerDescriptor,
   getPrimitiveDescriptor, isIsoDateDescriptor, isLiteralDescriptor, isNullable, isOptional,
-  isUnionDescriptor,
+  isUnionDescriptor, unwrapSchemaReference,
 } from './modifiers.js';
 import { parseIso8601Date, parseStringBoolean, parseStringNumber } from './parsers.js';
 import { SchemaField } from './types.js';
@@ -10,6 +10,7 @@ import { SchemaField } from './types.js';
 export type TextParseResult = { success: true; value: any } | { success: false; code: string; error: string };
 
 export function parseTextField(field: SchemaField, raw: string, path: string, source: Extract<BindingSource, 'query' | 'route' | 'header'>): TextParseResult {
+  field = unwrapSchemaReference(field);
   if (isOptional(field) || isNullable(field)) return parseTextField(field.inner, raw, path, source);
   const primitive = getPrimitiveDescriptor(field);
   if (primitive?.type === 'string') return { success: true, value: raw };

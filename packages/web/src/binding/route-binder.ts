@@ -1,11 +1,12 @@
 import { BindingErrorEntry, RequestBindingException } from './binding-error.js';
-import { isArrayDescriptor, isNullable, isObjectDescriptor, isOptional } from './modifiers.js';
+import { isArrayDescriptor, isLazyDescriptor, isNamedDescriptor, isNullable, isObjectDescriptor, isOptional, unwrapSchemaReference } from './modifiers.js';
 import { isStandardSchema, validateStandardSchema } from './body-binder.js';
 import { parseTextField } from './text-parser.js';
 import { BindingSchema } from './types.js';
 
 export function bindRoute(schemaInput: any, routeParams: Record<string, string | undefined>): any {
   if (isStandardSchema(schemaInput)) return validateStandardSchema(schemaInput, routeParams, 'route');
+  schemaInput = unwrapSchemaReference(schemaInput);
   const descriptor = isObjectDescriptor(schemaInput) ? schemaInput : undefined;
   const schema: BindingSchema = descriptor ? descriptor.schema : schemaInput;
   const errors: BindingErrorEntry[] = [];
@@ -15,10 +16,10 @@ export function bindRoute(schemaInput: any, routeParams: Record<string, string |
     let current: any = field;
     let optional = false;
     let nullable = false;
-    while (isOptional(current) || isNullable(current)) {
+    while (isOptional(current) || isNullable(current) || isNamedDescriptor(current) || isLazyDescriptor(current)) {
       if (isOptional(current)) optional = true;
       if (isNullable(current)) nullable = true;
-      current = current.inner;
+      current = isLazyDescriptor(current) ? current.resolve() : current.inner;
     }
     const raw = routeParams[key];
     if (raw === undefined || raw === '') {

@@ -16,7 +16,9 @@ import {
   enumeration,
   integer,
   isoDate,
+  lazy,
   literal,
+  named,
   nullable,
   optional,
   passthroughObject,
@@ -24,6 +26,8 @@ import {
   parseStringBoolean,
   parseStringNumber,
   validateStandardSchema,
+  unwrapSchemaReference,
+  type SchemaField,
 } from '../index.js';
 
 describe('HTTP Request Binding - Primitives & Modifiers', () => {
@@ -1016,3 +1020,79 @@ describe('HTTP Request Binding - WebApplication Integration & RFC 9457 Problem D
   });
 });
 
+
+describe('HTTP Request Binding - named() and lazy() schema references', () => {
+  const Role = named('Role', enumeration({ admin: 'admin', member: 'member' } as const));
+  const Address = named('Address', { street: String, city: String });
+  const User = named('User', {
+    id: integer(),
+    role: Role,
+    address: optional(Address),
+    previous: nullable(Address),
+  });
+
+  interface Category { name: string; children: Category[] }
+  const CategorySchema = named('Category', {
+    name: String,
+    children: array(lazy<Category>((): SchemaField => CategorySchema)),
+  });
+
+  it('binds a named body exactly like its inner schema', () => {
+    const typed: Infer<typeof User> = bindBody(User, { id: 1, role: 'admin', previous: { street: 'Main', city: 'Oslo' } });
+    const role: 'admin' | 'member' = typed.role;
+    const city: string | undefined = typed.address?.city;
+    assert.equal(role, 'admin');
+    assert.equal(city, undefined);
+    assert.deepEqual(typed, { id: 1, role: 'admin', previous: { street: 'Main', city: 'Oslo' } });
+  });
+
+  it('reports nested errors through named schemas with full paths', () => {
+    assert.throws(
+      () => bindBody(User, { id: 1, role: 'owner', address: { street: 'Main' }, previous: null }),
+      (error: unknown) => error instanceof RequestBindingException &&
+        error.entries.some((entry) => entry.path === 'role' && entry.code === 'invalid_enum_value') &&
+        error.entries.some((entry) => entry.path === 'address.city' && entry.code === 'required'),
+    );
+  });
+
+  it('binds recursive schemas through lazy()', () => {
+    const input = { name: 'root', children: [{ name: 'leaf', children: [] }] };
+    const result: Category = bindBody(CategorySchema, input);
+    assert.deepEqual(result, input);
+    assert.throws(
+      () => bindBody(CategorySchema, { name: 'root', children: [{ name: 'leaf', children: [{ name: 1, children: [] }] }] }),
+      (error: unknown) => error instanceof RequestBindingException &&
+        error.entries.some((entry) => entry.path === 'children[0].children[0].name'),
+    );
+  });
+
+  it('unwraps named schemas and fields for query and route binding', () => {
+    const Paging = named('Paging', { page: integer(), role: optional(Role), tags: optional(array(named('Tag', String))) });
+    assert.deepEqual(bindQuery(Paging, new URLSearchParams('page=2&role=member&tags=a&tags=b')), { page: 2, role: 'member', tags: ['a', 'b'] });
+    assert.deepEqual(bindRoute(named('UserRoute', { id: integer() }), { id: '7' }), { id: 7 });
+  });
+
+  it('rejects invalid component names and self-referencing lazy chains', () => {
+    assert.throws(() => named('Bad Name', String), TypeError);
+    assert.throws(() => named('Bad/Name', String), TypeError);
+    const loop: SchemaField = lazy((): SchemaField => loop);
+    assert.throws(() => unwrapSchemaReference(loop), TypeError);
+  });
+
+  it('binds discriminated unions whose variants are named()', () => {
+    const Card = named('CardPayment', { type: literal('card'), last4: String });
+    const Bank = named('BankPayment', { type: enumeration({ sepa: 'sepa', ach: 'ach' } as const), iban: String });
+    const Payment = discriminatedUnion('type', [Card, Bank]);
+
+    const card: Infer<typeof Payment> = bindBody(Payment, { type: 'card', last4: '4242' });
+    assert.deepEqual(card, { type: 'card', last4: '4242' });
+    assert.deepEqual(bindBody(Payment, { type: 'ach', iban: 'X' }), { type: 'ach', iban: 'X' });
+    assert.throws(
+      () => bindBody(Payment, { type: 'card', iban: 'X' }),
+      (error: unknown) => error instanceof RequestBindingException &&
+        error.entries.some((entry) => entry.path === 'last4' && entry.code === 'required'),
+    );
+    assert.throws(() => discriminatedUnion('type', [Card, named('Other', { type: literal('card') })]), /duplicate value/);
+    assert.throws(() => discriminatedUnion('type', [named('Bad', passthroughObject({ type: literal('x') })) as any]), TypeError);
+  });
+});

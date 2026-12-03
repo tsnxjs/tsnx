@@ -17,15 +17,19 @@ import {
   enumeration,
   integer,
   isoDate,
+  lazy,
   literal,
+  named,
   rawJsonSchema,
   union,
+  type SchemaField,
 } from '@tsnx/web';
 import {
   addOpenApi,
   mapOpenApi,
   generateOpenApiDocument,
   convertToJsonSchema,
+  OpenApiSchemaRegistry,
   PROBLEM_DETAILS_SCHEMA,
 } from '../index.js';
 
@@ -377,8 +381,9 @@ describe('Milestone 06: @tsnx/openapi Document Generation', () => {
     assert.strictEqual(res400.description, 'Bad Request');
     assert.deepStrictEqual(
       res400.content?.['application/problem+json']?.schema,
-      PROBLEM_DETAILS_SCHEMA,
+      { $ref: '#/components/schemas/ProblemDetails' },
     );
+    assert.deepStrictEqual(doc.components?.schemas?.ProblemDetails, PROBLEM_DETAILS_SCHEMA);
 
     // Bare parameter in GET /items/{itemId}
     const itemGet = doc.paths['/items/{itemId}']?.get;
@@ -537,5 +542,215 @@ describe('Milestone 06: @tsnx/openapi Document Generation', () => {
     assert.ok(healthGet);
     assert.deepStrictEqual(healthGet.security, []);
     assert.strictEqual(healthGet.responses['401'], undefined);
+  });
+  test('named() schemas are emitted once under components.schemas and referenced with $ref', () => {
+    app = WebApplication.createBuilder().build();
+    const Role = named('Role', enumeration({ admin: 'admin', member: 'member' } as const));
+    const Address = named('Address', { street: String, city: String });
+    const User = named('User', {
+      id: integer(),
+      role: Role,
+      address: optional(Address),
+      previous: nullable(Address),
+      tags: array(named('Tag', String)),
+    });
+
+    app.mapPost('/users', [body(User)], () => Results.ok()).produces(201, User);
+    app.mapGet('/users', () => Results.ok()).produces(200, array(User));
+    app.mapGet('/users/:id', [route({ id: integer() }), query({ role: optional(Role) })], () => Results.ok()).produces(200, User);
+
+    const doc = generateOpenApiDocument(app);
+    const userRef = { $ref: '#/components/schemas/User' };
+    assert.deepStrictEqual(doc.paths['/users']?.post?.requestBody?.content['application/json']?.schema, userRef);
+    assert.deepStrictEqual((doc.paths['/users']?.post?.responses['201'] as any).content['application/json'].schema, userRef);
+    assert.deepStrictEqual((doc.paths['/users']?.get?.responses['200'] as any).content['application/json'].schema, { type: 'array', items: userRef });
+    const roleParam = doc.paths['/users/{id}']?.get?.parameters?.find((p) => p.name === 'role');
+    assert.deepStrictEqual(roleParam, { name: 'role', in: 'query', required: false, schema: { $ref: '#/components/schemas/Role' } });
+
+    assert.deepStrictEqual(Object.keys(doc.components?.schemas ?? {}), ['Address', 'Role', 'Tag', 'User']);
+    assert.deepStrictEqual(doc.components?.schemas?.User, {
+      type: 'object',
+      properties: {
+        id: { type: 'integer' },
+        role: { $ref: '#/components/schemas/Role' },
+        address: { $ref: '#/components/schemas/Address' },
+        previous: { anyOf: [{ $ref: '#/components/schemas/Address' }, { type: 'null' }] },
+        tags: { type: 'array', items: { $ref: '#/components/schemas/Tag' } },
+      },
+      required: ['id', 'role', 'previous', 'tags'],
+      additionalProperties: false,
+    });
+    assert.deepStrictEqual(doc.components?.schemas?.Role, { type: 'string', enum: ['admin', 'member'] });
+    assert.deepStrictEqual(doc.components?.schemas?.Address, {
+      type: 'object',
+      properties: { street: { type: 'string' }, city: { type: 'string' } },
+      required: ['street', 'city'],
+      additionalProperties: false,
+    });
+  });
+
+  test('recursive schemas declared with named() and lazy() reference themselves', () => {
+    app = WebApplication.createBuilder().build();
+    interface Category { name: string; children: Category[] }
+    const CategorySchema = named('Category', {
+      name: String,
+      children: array(lazy<Category>((): SchemaField => CategorySchema)),
+    });
+    app.mapGet('/categories', () => Results.ok()).produces(200, CategorySchema);
+
+    const doc = generateOpenApiDocument(app);
+    assert.deepStrictEqual(doc.components?.schemas?.Category, {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        children: { type: 'array', items: { $ref: '#/components/schemas/Category' } },
+      },
+      required: ['name', 'children'],
+      additionalProperties: false,
+    });
+
+    assert.throws(() => convertToJsonSchema(CategorySchema), /recursive/);
+  });
+
+  test('convertToJsonSchema inlines named() schemas unless given a registry', () => {
+    const Address = named('Address', { city: String });
+    assert.deepStrictEqual(convertToJsonSchema({ home: Address }), {
+      type: 'object',
+      properties: { home: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'], additionalProperties: false } },
+      required: ['home'],
+      additionalProperties: false,
+    });
+
+    const registry = new OpenApiSchemaRegistry();
+    assert.deepStrictEqual(convertToJsonSchema({ home: Address, work: optional(Address) }, registry), {
+      type: 'object',
+      properties: { home: { $ref: '#/components/schemas/Address' }, work: { $ref: '#/components/schemas/Address' } },
+      required: ['home'],
+      additionalProperties: false,
+    });
+    assert.deepStrictEqual(Object.keys(registry.schemas), ['Address']);
+  });
+
+  test('two different schemas with the same component name are rejected', () => {
+    app = WebApplication.createBuilder().build();
+    app.mapPost('/a', [body(named('Payload', { a: String }))], () => Results.ok());
+    app.mapPost('/b', [body(named('Payload', { b: String }))], () => Results.ok());
+    assert.throws(() => generateOpenApiDocument(app!), /'Payload' is used by two different schemas/);
+  });
+
+  test('schemaReferenceId renames or inlines named() schemas', () => {
+    app = WebApplication.createBuilder().build();
+    const Role = named('Role', enumeration({ admin: 'admin' } as const));
+    const User = named('User', { role: Role });
+    app.mapPost('/users', [body(User)], () => Results.ok());
+
+    const doc = generateOpenApiDocument(app, {
+      schemaReferenceId: (name) => name === 'Role' ? null : `Api.${name}`,
+    });
+    assert.deepStrictEqual(doc.paths['/users']?.post?.requestBody?.content['application/json']?.schema, { $ref: '#/components/schemas/Api.User' });
+    assert.deepStrictEqual(doc.components?.schemas?.['Api.User']?.properties?.role, { type: 'string', enum: ['admin'] });
+    assert.strictEqual(doc.components?.schemas?.Role, undefined);
+  });
+
+  test('application-supplied component schemas win over generated ones', () => {
+    app = WebApplication.createBuilder().build();
+    app.mapPost('/users', [body(named('User', { name: String }))], () => Results.ok()).producesProblem(400);
+    const customProblem = { type: 'object', description: 'custom' };
+    const doc = generateOpenApiDocument(app, {
+      components: { schemas: { User: { type: 'object', description: 'hand-written' }, ProblemDetails: customProblem } },
+    });
+    assert.deepStrictEqual(doc.components?.schemas?.User, { type: 'object', description: 'hand-written' });
+    assert.deepStrictEqual(doc.components?.schemas?.ProblemDetails, customProblem);
+    assert.deepStrictEqual(doc.paths['/users']?.post?.requestBody?.content['application/json']?.schema, { $ref: '#/components/schemas/User' });
+  });
+
+  test('request body docs on a named schema are applied to a local copy, not the shared component', () => {
+    app = WebApplication.createBuilder().build();
+    const Item = named('Item', { sku: String, quantity: integer() });
+    const Order = named('Order', { customerName: String, items: array(Item), billing: nullable(named('Billing', { city: String })) });
+    app.mapPost('/orders', [body(Order)], () => Results.ok())
+      .withOpenApiDocs({ requestBody: { properties: {
+        customerName: { example: 'Ada Lovelace' },
+        'items[].sku': { example: 'SKU-001' },
+        'billing.city': { example: 'Oslo' },
+      } } });
+    app.mapPut('/orders', [body(Order)], () => Results.ok());
+
+    const doc = generateOpenApiDocument(app);
+    const documented = doc.paths['/orders']?.post?.requestBody?.content['application/json']?.schema;
+    assert.equal(documented.properties.customerName.example, 'Ada Lovelace');
+    assert.equal(documented.properties.items.items.properties.sku.example, 'SKU-001');
+    assert.equal(documented.properties.billing.anyOf[0].properties.city.example, 'Oslo');
+    assert.deepStrictEqual(documented.properties.items.items.properties.quantity, { type: 'integer' });
+
+    assert.deepStrictEqual(doc.paths['/orders']?.put?.requestBody?.content['application/json']?.schema, { $ref: '#/components/schemas/Order' });
+    assert.strictEqual(doc.components?.schemas?.Order?.properties?.customerName?.example, undefined);
+    assert.deepStrictEqual(doc.components?.schemas?.Order?.properties?.items, { type: 'array', items: { $ref: '#/components/schemas/Item' } });
+    assert.strictEqual(doc.components?.schemas?.Item?.properties?.sku?.example, undefined);
+    assert.strictEqual(doc.components?.schemas?.Billing?.properties?.city?.example, undefined);
+  });
+
+  test('schema adapters can register components through the adapter context', () => {
+    app = WebApplication.createBuilder().build();
+    const Money = {
+      '~standard': { version: 1 as const, vendor: 'external-test', validate: (value: unknown) => ({ value }) },
+    };
+    app.mapPost('/pay', [body(Money)], () => Results.ok());
+    app.mapPost('/refund', [body(Money)], () => Results.ok());
+
+    const doc = generateOpenApiDocument(app, {
+      schemaAdapters: [(schema, context) => schema === Money
+        ? context.registerSchema('Money', { type: 'object', properties: { amount: { type: 'integer' } } }, Money)
+        : undefined],
+    });
+    assert.deepStrictEqual(doc.paths['/pay']?.post?.requestBody?.content['application/json']?.schema, { $ref: '#/components/schemas/Money' });
+    assert.deepStrictEqual(doc.paths['/refund']?.post?.requestBody?.content['application/json']?.schema, { $ref: '#/components/schemas/Money' });
+    assert.deepStrictEqual(doc.components?.schemas?.Money, { type: 'object', properties: { amount: { type: 'integer' } } });
+  });
+
+  test('named discriminated union variants become $refs with a discriminator mapping', () => {
+    app = WebApplication.createBuilder().build();
+    const Card = named('CardPayment', { type: literal('card'), last4: String });
+    const Bank = named('BankPayment', { type: enumeration({ sepa: 'sepa', ach: 'ach' } as const), iban: String });
+    const Payment = discriminatedUnion('type', [Card, Bank, { type: literal('cash') }]);
+    app.mapPost('/payments', [body({ payment: Payment })], () => Results.ok())
+      .withOpenApiDocs({ requestBody: { properties: { 'payment.last4': { example: '4242' } } } });
+    app.mapPut('/payments', [body({ payment: Payment })], () => Results.ok());
+
+    const doc = generateOpenApiDocument(app);
+    const payment = doc.paths['/payments']?.put?.requestBody?.content['application/json']?.schema.properties.payment;
+    assert.deepStrictEqual(payment, {
+      oneOf: [
+        { $ref: '#/components/schemas/CardPayment' },
+        { $ref: '#/components/schemas/BankPayment' },
+        {
+          type: 'object',
+          properties: { type: { type: 'string', const: 'cash' } },
+          required: ['type'],
+          additionalProperties: false,
+          title: 'type: cash',
+        },
+      ],
+      discriminator: {
+        propertyName: 'type',
+        mapping: {
+          card: '#/components/schemas/CardPayment',
+          sepa: '#/components/schemas/BankPayment',
+          ach: '#/components/schemas/BankPayment',
+        },
+      },
+    });
+    assert.deepStrictEqual(doc.components?.schemas?.CardPayment, {
+      type: 'object',
+      properties: { type: { type: 'string', const: 'card' }, last4: { type: 'string' } },
+      required: ['type', 'last4'],
+      additionalProperties: false,
+    });
+
+    const documented = doc.paths['/payments']?.post?.requestBody?.content['application/json']?.schema.properties.payment;
+    assert.equal(documented.oneOf[0].properties.last4.example, '4242');
+    assert.strictEqual(doc.components?.schemas?.CardPayment?.properties?.last4?.example, undefined);
+
+    assert.deepStrictEqual(convertToJsonSchema(Payment).oneOf[0].title, 'type: card');
   });
 });

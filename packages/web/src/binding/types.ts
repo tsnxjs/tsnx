@@ -11,6 +11,8 @@ export const OBJECT_SYMBOL: unique symbol = Symbol('tsnx.binding.object');
 export const INTEGER_SYMBOL: unique symbol = Symbol('tsnx.binding.integer');
 export const ISO_DATE_SYMBOL: unique symbol = Symbol('tsnx.binding.iso-date');
 export const RAW_JSON_SCHEMA_SYMBOL: unique symbol = Symbol('tsnx.binding.raw-json-schema');
+export const NAMED_SYMBOL: unique symbol = Symbol('tsnx.binding.named');
+export const LAZY_SYMBOL: unique symbol = Symbol('tsnx.binding.lazy');
 
 export type PrimitiveConstructor = StringConstructor | NumberConstructor | BooleanConstructor;
 export type PrimitiveKind = 'string' | 'number' | 'boolean';
@@ -46,7 +48,9 @@ export interface ObjectDescriptor<S extends BindingSchema = BindingSchema> {
   readonly schema: S;
   readonly unknownProperties: 'reject' | 'passthrough';
 }
-export interface DiscriminatedUnionDescriptor<K extends string = string, V extends readonly BindingSchema[] = readonly BindingSchema[], O = unknown> {
+/** A discriminated union variant: a plain object schema, optionally given a component name with `named()`. */
+export type DiscriminatedVariant = BindingSchema | NamedDescriptor<BindingSchema>;
+export interface DiscriminatedUnionDescriptor<K extends string = string, V extends readonly DiscriminatedVariant[] = readonly DiscriminatedVariant[], O = unknown> {
   readonly [DISCRIMINATED_UNION_SYMBOL]: true;
   readonly discriminator: K;
   readonly variants: V;
@@ -59,6 +63,19 @@ export interface RawJsonSchemaDescriptor<S extends Record<string, unknown> = Rec
   readonly schema: S;
 }
 
+/** A schema with a stable component name. Binding treats it like `inner`; OpenAPI emits it once under `components.schemas`. */
+export interface NamedDescriptor<T = any> {
+  readonly [NAMED_SYMBOL]: true;
+  readonly name: string;
+  readonly inner: T;
+}
+/** A deferred schema reference, used for recursive or forward-declared schemas. `T` is the bound value type. */
+export interface LazyDescriptor<T = unknown> {
+  readonly [LAZY_SYMBOL]: true;
+  readonly resolve: () => SchemaField;
+  readonly __output?: T;
+}
+
 export type SchemaField =
   | PrimitiveConstructor
   | OptionalDescriptor<any>
@@ -67,16 +84,18 @@ export type SchemaField =
   | EnumDescriptor<any>
   | LiteralDescriptor<any>
   | UnionDescriptor<readonly SchemaField[]>
-  | DiscriminatedUnionDescriptor<string, readonly BindingSchema[]>
+  | DiscriminatedUnionDescriptor<string, readonly DiscriminatedVariant[]>
   | ObjectDescriptor<BindingSchema>
   | IntegerDescriptor
   | IsoDateDescriptor
   | RawJsonSchemaDescriptor<any>
+  | NamedDescriptor<any>
+  | LazyDescriptor<any>
   | BindingSchema;
 
 export interface BindingSchema { readonly [key: string]: SchemaField }
 export type BindingObjectSchema = BindingSchema | ObjectDescriptor<BindingSchema>;
-export type BindingRootSchema = BindingObjectSchema | DiscriminatedUnionDescriptor<string, readonly BindingSchema[]> | UnionDescriptor<readonly SchemaField[]> | ArrayDescriptor<SchemaField>;
+export type BindingRootSchema = BindingObjectSchema | DiscriminatedUnionDescriptor<string, readonly DiscriminatedVariant[]> | UnionDescriptor<readonly SchemaField[]> | ArrayDescriptor<SchemaField> | NamedDescriptor<any> | LazyDescriptor<any>;
 export interface StandardSchemaInput<O = unknown> {
   readonly '~standard': {
     readonly version: 1;
@@ -101,11 +120,14 @@ export type InferObject<T extends BindingSchema> = string extends keyof T ? Reco
 };
 type IsOptional<T> = T extends OptionalDescriptor<any> ? true
   : T extends NullableDescriptor<infer U> ? IsOptional<U>
+  : T extends NamedDescriptor<infer U> ? IsOptional<U>
   : false;
 type InferUnion<T extends readonly SchemaField[]> = InferField<T[number]>;
 
 export type InferField<T> =
-  T extends OptionalDescriptor<infer U> ? InferField<U>
+  T extends NamedDescriptor<infer U> ? InferField<U>
+  : T extends LazyDescriptor<infer O> ? O
+  : T extends OptionalDescriptor<infer U> ? InferField<U>
   : T extends NullableDescriptor<infer U> ? InferField<U> | null
   : T extends ArrayDescriptor<infer U> ? InferField<U>[]
   : T extends EnumDescriptor<infer E> ? E[keyof E]
@@ -122,7 +144,9 @@ export type InferField<T> =
   : T extends BindingSchema ? InferObject<T>
   : never;
 
-export type Infer<T> = T extends StandardSchemaInput<infer O> ? O
+export type Infer<T> = T extends NamedDescriptor<infer U> ? Infer<U>
+  : T extends LazyDescriptor<infer O> ? O
+  : T extends StandardSchemaInput<infer O> ? O
   : T extends ObjectDescriptor<infer S> ? InferObject<S>
   : T extends BindingSchema ? InferObject<T>
   : T extends DiscriminatedUnionDescriptor<any, any, infer O> ? O

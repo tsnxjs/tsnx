@@ -31,6 +31,11 @@ domain validation remain the responsibility of libraries such as `fluentv`.
   replace native descriptors or dictate application validation architecture.
   Each input uses exactly one schema source: native descriptors or Standard
   Schema, never both at once.
+- `named(name, schema)` and `lazy(() => schema)` are documentation and
+  reference wrappers, not validation: binding treats them exactly like the
+  schema they wrap. `named()` lets OpenAPI emit a reusable `$ref` component;
+  `lazy()` allows recursive schemas. See
+  [ADR 0017](./decisions/0017-openapi-schema-components.md).
 - OpenAPI is generated directly from native descriptors. External schema
   packages can provide `OpenApiOptions.schemaAdapters`; without a matching
   adapter, the external schema is emitted as `{}` rather than guessed from its

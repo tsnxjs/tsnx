@@ -4,10 +4,10 @@ import {
   getPrimitiveDescriptor,
   isIntegerDescriptor, isIsoDateDescriptor, isLiteralDescriptor,
   isNullable, isObjectDescriptor, isOptional, isRawJsonSchemaDescriptor,
-  isUnionDescriptor,
+  isUnionDescriptor, isLazyDescriptor, isNamedDescriptor, unwrapSchemaReference, getDiscriminatedVariantSchema,
 } from './modifiers.js';
 import { parseIso8601Date } from './parsers.js';
-import { BindingSchema, SchemaField, StandardIssue, StandardSchemaInput } from './types.js';
+import { BindingSchema, DiscriminatedVariant, SchemaField, StandardIssue, StandardSchemaInput } from './types.js';
 
 type ParseResult = { success: true; value: any; omitted?: boolean } | { success: false };
 export function isStandardSchema(value: unknown): value is StandardSchemaInput<any> {
@@ -54,6 +54,7 @@ export function formatStandardPath(path: readonly (PropertyKey | { key: Property
 }
 
 function parseField(field: SchemaField, value: unknown, path: string, errors: BindingErrorEntry[], source: BindingErrorEntry['source']): ParseResult {
+  if (isNamedDescriptor(field) || isLazyDescriptor(field)) return parseField(unwrapSchemaReference(field), value, path, errors, source);
   if (isOptional(field)) {
     if (value === undefined) return { success: true, value: undefined, omitted: true };
     return parseField(field.inner, value, path, errors, source);
@@ -148,7 +149,7 @@ function parseObject(schema: BindingSchema, value: unknown, parentPath: string, 
 }
 
 function parseDiscriminatedUnion(
-  descriptor: { discriminator: string; variants: readonly BindingSchema[] }, value: unknown,
+  descriptor: { discriminator: string; variants: readonly DiscriminatedVariant[] }, value: unknown,
   parentPath: string, errors: BindingErrorEntry[], source: BindingErrorEntry['source'],
 ): ParseResult {
   if (!isRecord(value)) return fail(errors, source, parentPath, 'invalid_type', 'Expected an object');
@@ -156,12 +157,14 @@ function parseDiscriminatedUnion(
   if (!Object.prototype.hasOwnProperty.call(value, key)) {
     return fail(errors, source, joinPath(parentPath, key), 'required', `Discriminator '${key}' is required`);
   }
-  const variant = descriptor.variants.find((candidate) => getDiscriminatorValues(candidate[key]).includes(value[key]));
+  const variant = descriptor.variants.map(getDiscriminatedVariantSchema)
+    .find((candidate) => getDiscriminatorValues(candidate[key]).includes(value[key]));
   if (!variant) return fail(errors, source, joinPath(parentPath, key), 'invalid_discriminator', `Unknown discriminator value '${String(value[key])}'`);
   return parseObject(variant, value, parentPath, errors, source, false);
 }
 
 function getDiscriminatorValues(field: SchemaField | undefined): unknown[] {
+  field = unwrapSchemaReference(field);
   if (isOptional(field) || isNullable(field)) return getDiscriminatorValues(field.inner);
   if (isLiteralDescriptor(field)) return [field.value];
   if (isEnumDescriptor(field)) return [...field.values];

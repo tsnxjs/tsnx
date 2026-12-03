@@ -1,4 +1,4 @@
-import { WebApplication, isStandardSchema } from '@tsnx/web';
+import { WebApplication, isStandardSchema, unwrapSchemaReference } from '@tsnx/web';
 import {
   OpenApiDocument,
   OpenApiInfo,
@@ -8,9 +8,12 @@ import {
   OpenApiOptions,
   OpenApiEndpointDocs,
   OpenApiResponse,
+  OpenApiSchemaAdapterContext,
 } from './types.js';
 import {
+  OpenApiSchemaRegistry,
   PROBLEM_DETAILS_SCHEMA,
+  PROBLEM_DETAILS_SCHEMA_NAME,
   convertSchemaFieldToJsonSchema,
   convertToJsonSchema,
 } from './schema-converter.js';
@@ -67,6 +70,17 @@ export function generateOpenApiDocument(
   const defaultSchemeName = options.defaultSecurityScheme ?? 'BearerAuth';
   let hasProtectedEndpoints = false;
   const components: Record<string, any> = options.components ? structuredClone(options.components) : {};
+  const registry = new OpenApiSchemaRegistry({
+    existing: components.schemas,
+    referenceId: options.schemaReferenceId,
+  });
+  const adapterContext: OpenApiSchemaAdapterContext = {
+    registerSchema: (name, schema, owner) => registry.register(name, schema, owner),
+    convert: (schema) => convertSchema(schema, options, registry, adapterContext),
+  };
+  const convert = (schema: unknown): any => convertSchema(schema, options, registry, adapterContext);
+  const problemDetailsSchema = (): any =>
+    registry.register(PROBLEM_DETAILS_SCHEMA_NAME, structuredClone(PROBLEM_DETAILS_SCHEMA), PROBLEM_DETAILS_SCHEMA);
 
   for (const endpoint of app.endpoints) {
     // Skip self-documentation endpoints if registered
@@ -94,27 +108,29 @@ export function generateOpenApiDocument(
     // Inspect argument descriptors
     for (const descriptor of endpoint.descriptors) {
       if (descriptor.source === 'route' && descriptor.schema) {
-        const routeSchema = isStandardSchema(descriptor.schema) ? convertSchema(descriptor.schema, options) : undefined;
-        const fields = routeSchema?.properties ?? descriptor.schema;
+        const routeInput = unwrapSchemaReference<any>(descriptor.schema);
+        const routeSchema = isStandardSchema(routeInput) ? convert(routeInput) : undefined;
+        const fields = routeSchema?.properties ?? routeInput.schema ?? routeInput;
         for (const [key, field] of Object.entries(fields)) {
           parameters.push({
             name: key,
             in: 'path',
             required: true,
-            schema: routeSchema ? field : convertSchemaFieldToJsonSchema(field),
+            schema: routeSchema ? field : convertSchemaFieldToJsonSchema(field, registry),
           });
           documentedPathParams.add(key);
         }
       } else if (descriptor.source === 'query' && descriptor.schema) {
-        const querySchema = isStandardSchema(descriptor.schema) ? convertSchema(descriptor.schema, options) : undefined;
-        const fields = querySchema?.properties ?? descriptor.schema;
+        const queryInput = unwrapSchemaReference<any>(descriptor.schema);
+        const querySchema = isStandardSchema(queryInput) ? convert(queryInput) : undefined;
+        const fields = querySchema?.properties ?? queryInput.schema ?? queryInput;
         const required = new Set<string>(querySchema?.required ?? []);
         for (const [key, field] of Object.entries(fields)) {
           parameters.push({
             name: key,
             in: 'query',
-            required: querySchema ? required.has(key) : !isOptional(field),
-            schema: querySchema ? field : convertSchemaFieldToJsonSchema(field),
+            required: querySchema ? required.has(key) : !isOptional(unwrapSchemaReference(field)),
+            schema: querySchema ? field : convertSchemaFieldToJsonSchema(field, registry),
           });
         }
       } else if (descriptor.source === 'header' && descriptor.name) {
@@ -123,14 +139,14 @@ export function generateOpenApiDocument(
           name: descriptor.name,
           in: 'header',
           required: false,
-          schema: descriptor.schema ? convertSchema(descriptor.schema, options) : { type: 'string' },
+          schema: descriptor.schema ? convert(descriptor.schema) : { type: 'string' },
         });
       } else if (descriptor.source === 'body' && descriptor.schema) {
         requestBody = {
           required: true,
           content: {
             'application/json': {
-              schema: convertSchema(descriptor.schema, options),
+              schema: convert(descriptor.schema),
             },
           },
         };
@@ -179,14 +195,14 @@ export function generateOpenApiDocument(
         if (item.kind === 'produces') {
           if (item.schema) {
             contentMap[item.contentType] = {
-              schema: convertSchema(item.schema, options),
+              schema: convert(item.schema),
             };
           } else {
             contentMap[item.contentType] = {};
           }
         } else if (item.kind === 'produces_problem') {
           contentMap[item.contentType] = {
-            schema: PROBLEM_DETAILS_SCHEMA,
+            schema: problemDetailsSchema(),
           };
         }
       }
@@ -218,7 +234,7 @@ export function generateOpenApiDocument(
           description: 'Unauthorized',
           content: {
             'application/problem+json': {
-              schema: PROBLEM_DETAILS_SCHEMA,
+              schema: problemDetailsSchema(),
             },
           },
         };
@@ -228,7 +244,7 @@ export function generateOpenApiDocument(
           description: 'Forbidden',
           content: {
             'application/problem+json': {
-              schema: PROBLEM_DETAILS_SCHEMA,
+              schema: problemDetailsSchema(),
             },
           },
         };
@@ -251,9 +267,8 @@ export function generateOpenApiDocument(
 
     const requestBodySchema = requestBody?.content?.['application/json']?.schema;
     if (requestBodySchema) {
-      const documentedSchema = structuredClone(requestBodySchema);
-      requestBody.content['application/json'].schema = documentedSchema;
-      applyRequestBodyDocs(endpoint.metadata, documentedSchema);
+      requestBody.content['application/json'].schema =
+        applyRequestBodyDocs(endpoint.metadata, structuredClone(requestBodySchema), registry);
     }
 
     if (!paths[openApiPath]) {
@@ -276,6 +291,12 @@ export function generateOpenApiDocument(
     }
   }
 
+  const generatedSchemaNames = Object.keys(registry.schemas).sort();
+  if (generatedSchemaNames.length > 0) {
+    const generated = Object.fromEntries(generatedSchemaNames.map((name) => [name, registry.schemas[name]]));
+    components.schemas = { ...generated, ...(components.schemas ?? {}) };
+  }
+
   const documentTags =
     tagsSet.size > 0 ? Array.from(tagsSet).map((name) => ({ name })) : undefined;
 
@@ -290,29 +311,37 @@ export function generateOpenApiDocument(
   };
 }
 
-function applyRequestBodyDocs(metadata: any, schema: any): void {
-  if (!schema) return;
+function applyRequestBodyDocs(metadata: any, schema: any, registry: OpenApiSchemaRegistry): any {
+  if (!schema) return schema;
   const docs = metadata.getCustom('openApi.docs') as OpenApiEndpointDocs | undefined;
   const properties = docs?.requestBody?.properties ?? {};
   const legacyEnums = metadata.getCustom('openApi.enums') as Record<string, readonly (string | number)[]> | undefined;
   const legacyExamples = metadata.getCustom('openApi.examples') as Record<string, unknown> | undefined;
   const legacyOverrides = metadata.getCustom('openApi.schemaOverrides') as Record<string, Record<string, unknown>> | undefined;
+  const hasDocs = [properties, legacyEnums, legacyExamples, legacyOverrides]
+    .some((entries) => entries && Object.keys(entries).length > 0);
+  if (!hasDocs) return schema;
+
+  // Documentation is endpoint-specific: copy referenced components into this operation along each
+  // documented path instead of changing the shared component.
+  const root = { schema };
+  const resolve = (path: string) => resolveSchemaProperty(root, path, registry);
 
   for (const [path, values] of Object.entries(legacyEnums ?? {})) {
-    const target = resolveSchemaProperty(schema, path);
+    const target = resolve(path);
     if (target) target.value.enum = [...values];
   }
   for (const [path, example] of Object.entries(legacyExamples ?? {})) {
-    const target = resolveSchemaProperty(schema, path);
+    const target = resolve(path);
     if (target) target.value.example = example;
   }
   for (const [path, override] of Object.entries(legacyOverrides ?? {})) {
-    const target = resolveSchemaProperty(schema, path);
+    const target = resolve(path);
     if (target) target.parent.properties[target.key] = override;
   }
 
   for (const [path, propertyDocs] of Object.entries(properties)) {
-    const target = resolveSchemaProperty(schema, path);
+    const target = resolve(path);
     if (!target) continue;
     if (propertyDocs.schema) target.parent.properties[target.key] = propertyDocs.schema;
     else {
@@ -320,20 +349,36 @@ function applyRequestBodyDocs(metadata: any, schema: any): void {
       if ('example' in propertyDocs) target.value.example = propertyDocs.example;
     }
   }
+  return root.schema;
 }
 
-function resolveSchemaProperty(root: any, path: string): { parent: any; key: string; value: any } | undefined {
+/** Replaces a `$ref` at `container[key]` with a local copy of the referenced schema and returns it. */
+function inlineReference(container: any, key: string | number, registry: OpenApiSchemaRegistry): any {
+  let node = container?.[key];
+  for (let depth = 0; node && typeof node.$ref === 'string' && depth < 32; depth++) {
+    const target = registry.resolve(node.$ref);
+    if (!target) break;
+    const { $ref: _ref, ...siblings } = node;
+    node = { ...structuredClone(target), ...siblings };
+    container[key] = node;
+  }
+  return node;
+}
+
+function resolveSchemaProperty(
+  root: { schema: any }, path: string, registry: OpenApiSchemaRegistry,
+): { parent: any; key: string; value: any } | undefined {
   const tokens = path.match(/[^.[\]]+|\[\d*\]/g) ?? [];
   if (!tokens.length) return undefined;
-  let current = root;
+  let current = inlineReference(root, 'schema', registry);
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
     if (token.startsWith('[')) {
-      if (!current?.items) return undefined;
-      current = current.items;
+      current = findArrayItems(current, registry);
+      if (!current) return undefined;
       continue;
     }
-    const property = findSchemaProperty(current, token);
+    const property = findSchemaProperty(current, token, registry);
     if (!property) return undefined;
     if (index === tokens.length - 1) return property;
     current = property.value;
@@ -341,19 +386,50 @@ function resolveSchemaProperty(root: any, path: string): { parent: any; key: str
   return undefined;
 }
 
-function findSchemaProperty(schema: any, key: string): { parent: any; key: string; value: any } | undefined {
-  if (schema?.properties?.[key]) return { parent: schema, key, value: schema.properties[key] };
-  for (const variant of schema?.oneOf ?? []) {
-    const property = findSchemaProperty(variant, key);
-    if (property) return property;
+/** Follows `items`, looking through `anyOf`/`oneOf` (such as a nullable array) and inlining `$ref`s on the way. */
+function findArrayItems(schema: any, registry: OpenApiSchemaRegistry): any {
+  if (schema?.items) return inlineReference(schema, 'items', registry);
+  for (const keyword of ['anyOf', 'oneOf'] as const) {
+    const variants = schema?.[keyword] as any[] | undefined;
+    if (!variants) continue;
+    for (let index = 0; index < variants.length; index++) {
+      const candidate = peek(variants[index], registry);
+      if (!candidate?.items && !candidate?.anyOf && !candidate?.oneOf) continue;
+      const items = findArrayItems(inlineReference(variants, index, registry), registry);
+      if (items) return items;
+    }
   }
   return undefined;
 }
 
-function convertSchema(schema: unknown, options: OpenApiOptions): any {
+function findSchemaProperty(schema: any, key: string, registry: OpenApiSchemaRegistry): { parent: any; key: string; value: any } | undefined {
+  if (schema?.properties?.[key]) {
+    return { parent: schema, key, value: inlineReference(schema.properties, key, registry) };
+  }
+  for (const keyword of ['oneOf', 'anyOf'] as const) {
+    const variants = schema?.[keyword] as any[] | undefined;
+    if (!variants) continue;
+    for (let index = 0; index < variants.length; index++) {
+      const candidate = peek(variants[index], registry);
+      if (!candidate?.properties?.[key] && !candidate?.oneOf && !candidate?.anyOf) continue;
+      const property = findSchemaProperty(inlineReference(variants, index, registry), key, registry);
+      if (property) return property;
+    }
+  }
+  return undefined;
+}
+
+/** Reads a schema through a `$ref` without copying it. */
+function peek(schema: any, registry: OpenApiSchemaRegistry): any {
+  return typeof schema?.$ref === 'string' ? registry.resolve(schema.$ref) : schema;
+}
+
+function convertSchema(
+  schema: unknown, options: OpenApiOptions, registry: OpenApiSchemaRegistry, context: OpenApiSchemaAdapterContext,
+): any {
   for (const adapter of options.schemaAdapters ?? []) {
-    const converted = adapter(schema);
+    const converted = adapter(schema, context);
     if (converted !== undefined) return converted;
   }
-  return convertToJsonSchema(schema);
+  return convertToJsonSchema(schema, registry);
 }
